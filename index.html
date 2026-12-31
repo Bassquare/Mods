@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Zombi AR</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;touch-action:none;user-select:none}
+html,body{height:100%;overflow:hidden;color:#fff;font:14px system-ui,sans-serif}
+video,canvas{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+video{z-index:-1}
+#ui{position:fixed;inset:0;z-index:2}
+#hud{position:absolute;top:14px;left:14px;right:14px;display:flex;justify-content:space-between;font-weight:700;text-shadow:0 1px 4px #000}
+#mira{position:absolute;left:50%;top:50%;width:36px;height:36px;margin:-18px;border:2px solid #fff;border-radius:50%}
+#mira::after{content:"";position:absolute;inset:14px;background:#f33;border-radius:50%}
+#aviso{position:absolute;top:30%;width:100%;text-align:center;font-size:22px;font-weight:800;text-shadow:0 2px 6px #000}
+#botones{position:absolute;bottom:28px;left:16px;right:16px;display:flex;gap:12px}
+button{border:0;border-radius:14px;padding:18px;font:700 16px system-ui;color:#fff;background:#334155}
+#disparo{flex:1;background:#dc2626}
+#menu{position:absolute;inset:0;background:#111a14;display:flex;flex-direction:column;gap:16px;justify-content:center;align-items:center;padding:28px;text-align:center}
+#dano{position:absolute;inset:0;box-shadow:inset 0 0 90px 30px #c00;opacity:0;pointer-events:none}
+</style>
+</head>
+<body>
+<video id="video" playsinline muted></video>
+<div id="ui">
+  <div id="dano"></div>
+  <div id="hud"><span id="vida"></span><span id="oleada"></span><span id="bajas"></span></div>
+  <div id="mira"></div>
+  <div id="aviso"></div>
+  <div id="botones"><button id="disparo">Disparar</button><button id="recarga">Recargar</button></div>
+  <div id="menu">
+    <h1>Zombi AR</h1>
+    <p id="info">Ponte de pie en un sitio despejado. Los zombis vienen de todas direcciones: gira para encontrarlos. Dos disparos al cuerpo o uno a la cabeza.</p>
+    <button id="jugar">Jugar</button>
+  </div>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/0.149.0/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+const renderer=new THREE.WebGLRenderer({alpha:true,antialias:true});
+renderer.setSize(innerWidth,innerHeight);
+renderer.xr.enabled=true;
+document.body.prepend(renderer.domElement);
+const scene=new THREE.Scene();
+const camera=new THREE.PerspectiveCamera(70,innerWidth/innerHeight,.05,50);
+camera.rotation.order="YXZ";
+scene.add(new THREE.HemisphereLight(0xffffff,0x334433,1.2));
+
+let xr=false, hayXR=false, jugando=false, zombis=[], vida, balas, bajas, oleada, pendientes, espera, recargando=false, audio, antes=0;
+navigator.xr?.isSessionSupported("immersive-ar").then(s=>hayXR=s);
+
+function caja(g,w,h,d,color,x,y){
+  const m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),new THREE.MeshLambertMaterial({color}));
+  m.position.set(x,y,0); g.add(m); return m;
+}
+function ojo(){ return new THREE.Vector3().setFromMatrixPosition((xr?renderer.xr.getCamera():camera).matrixWorld); }
+
+function crear(){
+  const g=new THREE.Group();
+  caja(g,.45,.6,.25,0x4d5d2f,0,1.1);
+  for(const s of [-1,1]){
+    caja(g,.17,.8,.2,0x26303d,s*.12,.4);
+    caja(g,.11,.11,.6,0x7ea63c,s*.29,1.3).position.z=.3;
+  }
+  const c=caja(g,.3,.3,.3,0x8fbc45,0,1.58); c.userData.cabeza=true;
+  for(const s of [-1,1]) caja(c,.06,.05,.02,0xff2222,s*.07,.03).position.z=.155;
+  c.children.forEach(o=>o.userData.cabeza=true);
+  const a=Math.random()*Math.PI*2, r=4+Math.random()*2, p=ojo();
+  g.position.set(p.x+Math.sin(a)*r,0,p.z+Math.cos(a)*r);
+  g.userData={hp:2,vel:.3+oleada*.05+Math.random()*.1,golpe:0,voz:Math.random()*3};
+  scene.add(g); zombis.push(g);
+}
+
+function sonido(f,dur,pan=0,vol=.2){
+  const o=audio.createOscillator(), v=audio.createGain(), p=audio.createStereoPanner();
+  o.type="sawtooth"; o.frequency.setValueAtTime(f,audio.currentTime);
+  o.frequency.exponentialRampToValueAtTime(f*.5,audio.currentTime+dur);
+  v.gain.setValueAtTime(vol,audio.currentTime);
+  v.gain.exponentialRampToValueAtTime(.001,audio.currentTime+dur);
+  p.pan.value=pan; o.connect(v).connect(p).connect(audio.destination);
+  o.start(); o.stop(audio.currentTime+dur);
+}
+function hud(){
+  $("vida").textContent="Vida "+vida;
+  $("oleada").textContent="Oleada "+oleada;
+  $("bajas").textContent="Bajas "+bajas;
+  $("recarga").textContent=recargando?"Recargando":"Recargar ("+balas+")";
+}
+function nuevaOleada(){
+  oleada++; pendientes=2+oleada*2; espera=2;
+  $("aviso").textContent="Oleada "+oleada;
+  setTimeout(()=>$("aviso").textContent="",1800);
+}
+function reiniciar(){
+  zombis.forEach(z=>scene.remove(z)); zombis=[];
+  vida=100; balas=12; bajas=0; oleada=0; recargando=false; jugando=true;
+  $("menu").style.display="none";
+  nuevaOleada(); hud();
+}
+function fin(){
+  jugando=false;
+  $("info").textContent=`Te atraparon en la oleada ${oleada}. Bajas: ${bajas}.`;
+  $("jugar").textContent="Jugar otra vez";
+  $("menu").style.display="flex";
+}
+
+async function empezar(){
+  audio ||= new AudioContext(); audio.resume();
+  if(!xr && !$("video").srcObject){
+    if(hayXR){
+      try{
+        const s=await navigator.xr.requestSession("immersive-ar",{requiredFeatures:["local-floor","dom-overlay"],domOverlay:{root:$("ui")}});
+        renderer.xr.setReferenceSpaceType("local-floor");
+        await renderer.xr.setSession(s);
+        xr=true;
+        s.addEventListener("end",()=>location.reload());
+      }catch(e){ hayXR=false; $("info").textContent="No se pudo abrir la RA. Pulsa Jugar para usar el modo cámara."; return; }
+    }else{
+      camera.position.y=1.5;
+      try{
+        $("video").srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:"environment"}});
+        await $("video").play();
+      }catch(e){
+        $("video").srcObject=null;
+        $("info").textContent=!window.isSecureContext
+          ?"La cámara está bloqueada porque el juego no está abierto desde https o localhost."
+          :"No se pudo abrir la cámara ("+e.name+"). Permite la cámara en los ajustes del sitio y cierra otras apps que la usen.";
+        return;
+      }
+      $("aviso").textContent="Arrastra para mirar";
+    }
+  }
+  reiniciar();
+}
+$("jugar").onclick=empezar;
+
+$("disparo").onpointerdown=()=>{
+  if(!jugando||recargando) return;
+  if(!balas) return recargar();
+  balas--; sonido(220,.12);
+  const m=(xr?renderer.xr.getCamera():camera).matrixWorld;
+  const rayo=new THREE.Raycaster(ojo(),new THREE.Vector3(0,0,-1).transformDirection(m));
+  scene.updateMatrixWorld();
+  const hit=rayo.intersectObjects(zombis,true)[0];
+  if(hit){
+    let z=hit.object; while(z.parent!==scene) z=z.parent;
+    z.userData.hp-=hit.object.userData.cabeza?2:1;
+    z.userData.golpe=.15;
+    if(z.userData.hp<=0){ scene.remove(z); zombis.splice(zombis.indexOf(z),1); bajas++; }
+  }
+  if(navigator.vibrate) navigator.vibrate(30);
+  hud();
+};
+function recargar(){
+  if(recargando||balas===12) return;
+  recargando=true; hud();
+  setTimeout(()=>{balas=12;recargando=false;hud();},1200);
+}
+$("recarga").onclick=recargar;
+
+let dedo=null;
+$("ui").onpointerdown=e=>{ if(!e.target.closest("button")) dedo=e; };
+$("ui").onpointermove=e=>{
+  if(!dedo||xr||e.pointerId!==dedo.pointerId) return;
+  camera.rotation.y+=(e.clientX-dedo.clientX)*.005;
+  camera.rotation.x=Math.max(-1,Math.min(1,camera.rotation.x+(e.clientY-dedo.clientY)*.005));
+  dedo=e;
+};
+$("ui").onpointerup=$("ui").onpointercancel=()=>dedo=null;
+
+renderer.setAnimationLoop(t=>{
+  const dt=Math.min(.05,(t-antes)/1000||0); antes=t;
+  $("dano").style.opacity=Math.max(0,$("dano").style.opacity-dt*2);
+  if(jugando){
+    const p=ojo(), m=(xr?renderer.xr.getCamera():camera).matrixWorld;
+    const derecha=new THREE.Vector3(1,0,0).transformDirection(m);
+    espera-=dt;
+    if(pendientes&&espera<=0){ crear(); pendientes--; espera=Math.max(.8,2.5-oleada*.2); }
+    for(const z of [...zombis]){
+      const u=z.userData, dx=p.x-z.position.x, dz=p.z-z.position.z, d=Math.hypot(dx,dz);
+      z.rotation.y=Math.atan2(dx,dz);
+      z.position.x+=dx/d*u.vel*dt; z.position.z+=dz/d*u.vel*dt;
+      u.golpe-=dt;
+      z.children[0].material.emissive.setHex(u.golpe>0?0x992222:0);
+      u.voz-=dt;
+      if(u.voz<=0){ sonido(110,.7,-(dx*derecha.x+dz*derecha.z)/d,Math.min(.25,.4/d)); u.voz=2+Math.random()*3; }
+      if(d<.6){
+        scene.remove(z); zombis.splice(zombis.indexOf(z),1);
+        vida=Math.max(0,vida-20); $("dano").style.opacity=1;
+        if(navigator.vibrate) navigator.vibrate(250);
+        hud(); if(!vida) fin();
+      }
+    }
+    if(jugando&&!pendientes&&!zombis.length) nuevaOleada(), hud();
+  }
+  renderer.render(scene,camera);
+});
+</script>
+</body>
+</html>
